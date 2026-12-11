@@ -89,7 +89,7 @@ export const DEFAULT_KNOBS: Knobs = {
   minFlowBuys: 4,
   maxSellShare: 0.18,
   minCreatorBuySol: 2.0,
-  pullbackShare: 0.06,
+  pullbackShare: 0.08,
   watchSlots: 160,
   stakeSol: 0.6,
   chunkSol: 0.6,
