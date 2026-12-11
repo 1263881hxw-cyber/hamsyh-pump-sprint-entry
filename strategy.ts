@@ -81,8 +81,8 @@ export const DEFAULT_KNOBS: Knobs = {
   maxReserveSol: 85,
   minBuyers: 16,
   minTrades: 10,
-  minRunup: 1.3,
-  maxRunup: 2.6,
+  minRunup: 1.15,
+  maxRunup: 3.2,
   nearPeakShare: 0.82,
   flowSlots: 30,
   minFlowSol: 3.0,
@@ -98,10 +98,10 @@ export const DEFAULT_KNOBS: Knobs = {
   maxExposureSol: 4.5,
   takeProfitShare: 0.5,
   trailArmShare: 0.25,
-  trailDropShare: 0.09,
+  trailDropShare: 0.12,
   stopLossShare: 0.05,
   exitFlowSlots: 10,
-  exitFlowSol: 0.5,
+  exitFlowSol: 0.7,
   whaleSellShare: 0.12,
   whaleSellMinSol: 0.5,
   maxHoldSlots: 300,
@@ -344,7 +344,7 @@ export function createStrategy(k: Knobs): Bot {
         } else {
           const nearGraduation = reserveSol >= 75;
           if (!pos.tpDone && gain >= k.takeProfitShare) {
-            sellShare = 0.45;
+            sellShare = 0.3;
             pos.tpDone = true;
           } else if (gain <= -k.stopLossShare) {
             sellShare = 1;
@@ -364,7 +364,7 @@ export function createStrategy(k: Knobs): Bot {
           if (sellShare === 0 && c && slot - c.lastTradeSlot >= k.staleSlots) sellShare = 1;
         }
         if (sellShare > 0) {
-          const tokens = sellShare >= 1 ? holding.token_amount : (holding.token_amount * 45n) / 100n;
+          const tokens = sellShare >= 1 ? holding.token_amount : (holding.token_amount * 30n) / 100n;
           if (tokens > 0n) {
             orders.push({
               side: 'sell',
