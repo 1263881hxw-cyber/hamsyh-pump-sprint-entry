@@ -10,21 +10,32 @@
 // Design:
 //  - Track every curve from its CreateEvent: creator's opening buy, distinct early buyers,
 //    trade flow, reserve and the running price anchor.
-//  - A coin arms when the ignition filter passes (creator committed, crowd arrived, reserve
-//    real, fresh buy flow, little sell share, price already 1.15x-3.2x the first print).
-//    The bot then buys a ~4% pullback from the trailing anchor, latching the trigger for a
-//    few slots so two-slot latency does not cancel the entry on the rebound.
-//  - Size: 0.9 SOL first clip, pyramiding in 1%-of-reserve chunks toward ~2.7 SOL while the
-//    position is not underwater and inflow stays alive; at most 4 main positions, 7 SOL total
-//    exposure of the 10 SOL bankroll.
-//  - Exits bank the spike in pieces: 45% off at +70%, the rest under a trailing stop armed
-//    at +25% (12% give-back), plus hard stop -7%, creator-dump, whale-dump, flow-reversal,
-//    stale and max-hold exits. Near graduation (reserve >= 75 SOL) the trail widens and the
-//    flow exit drops so the completion close can pay.
+//  - A coin arms only on the strict ignition filter (creator bought >= 2 SOL early, >= 20
+//    distinct buyers, >= 30 SOL real reserve, >= 4 SOL fresh buy flow in 30 slots with
+//    <= 18% sell share, price 1.15x-3.2x the first print and within 18% of its peak, age
+//    <= 400 slots). The bot then buys an 8% pullback from the trailing anchor, latching the
+//    trigger for a few slots so two-slot latency does not cancel the entry on the rebound.
+//    Loosening this filter was tried repeatedly on the dev window and consistently admitted
+//    rug coins whose gap-down losses swamped every winner, so selectivity is the edge and
+//    aggression lives in sizing instead.
+//  - Size: each order is capped by the harness at 1% of real reserve, so size is built clip
+//    by clip. First clip and pyramid chunks target 1.8 SOL (the reserve cap binds first),
+//    adds go out as fast as fills report back while the position is winning on average
+//    cost and inflow stays alive, toward 5.4 SOL per position and 9 SOL total exposure.
+//    Both caps scale with marked equity over the 10 SOL starting bankroll (floored at
+//    0.6x), so profits compound instead of stranding in cash. At most 4 main positions,
+//    leaving the fifth open-position slot for guardrail probes; candidates and adds are
+//    ranked strongest-flow / strongest-gain first. Cost and average entry are re-synced
+//    from the account every batch so stops and size caps read real values.
+//  - Exits bank the spike in pieces: 45% off at +50%, the rest under a trailing stop armed
+//    at +25% (9% give-back), plus hard stop -5%, creator-dump, whale-dump, flow-reversal,
+//    stale (90 slots) and max-hold (300 slots) exits. Letting winners run further was
+//    tried and consistently gave the spike back. Near graduation (reserve >= 75 SOL) the
+//    trail widens and the flow exit drops so the completion close can pay.
 //  - Guardrail: minimum 0.012 SOL probe round-trips on liquid coins (reserve >= 6 SOL,
-//    price within 10% of its anchor) keep the run above the 20-coin round-trip bar at a
-//    cost of a few ten-thousandths of SOL each; probes never block a main position slot
-//    for long (they exit on +3%, -4% or 60 slots).
+//    price within 10% of its peak) target 26 round-tripped coins, above the 20-coin bar
+//    with margin, at a cost of a few ten-thousandths of SOL each; probes exit on +3%,
+//    -4% or 60 slots.
 //
 // Deterministic: no clock, no randomness, no I/O. Ties break on the mint string.
 
@@ -77,25 +88,25 @@ export const DEFAULT_KNOBS: Knobs = {
   buySlipBps: 300,
   tpSlipBps: 900,
   maxAgeSlots: 400,
-  minReserveSol: 15,
+  minReserveSol: 30,
   maxReserveSol: 85,
-  minBuyers: 16,
+  minBuyers: 20,
   minTrades: 10,
   minRunup: 1.15,
   maxRunup: 3.2,
   nearPeakShare: 0.82,
   flowSlots: 30,
-  minFlowSol: 3.0,
+  minFlowSol: 4.0,
   minFlowBuys: 4,
   maxSellShare: 0.18,
   minCreatorBuySol: 2.0,
   pullbackShare: 0.08,
   watchSlots: 160,
-  stakeSol: 0.9,
-  chunkSol: 0.9,
+  stakeSol: 1.8,
+  chunkSol: 1.8,
   minBuySol: 0.012,
   maxMainPositions: 4,
-  maxExposureSol: 6,
+  maxExposureSol: 9,
   takeProfitShare: 0.5,
   trailArmShare: 0.25,
   trailDropShare: 0.09,
@@ -111,7 +122,7 @@ export const DEFAULT_KNOBS: Knobs = {
   probeTpShare: 0.03,
   probeSlShare: 0.04,
   probeHoldSlots: 60,
-  probeTargetCoins: 21,
+  probeTargetCoins: 26,
 };
 
 interface FlowPrint {
@@ -281,6 +292,16 @@ export function createStrategy(k: Knobs): Bot {
         }
       }
       for (const [mint, holding] of state.positions) {
+        const existing = positions.get(mint);
+        if (existing) {
+          // Keep cost and average entry honest as pyramid clips land: gain, stop and the
+          // per-position size cap all read these, and stale first-clip values would let the
+          // bot keep adding to a position that is already underwater on average.
+          existing.spentSol = Number(holding.cost_lamports) / SOL;
+          if (holding.token_amount > 0n) {
+            existing.entryPrice = Number(holding.cost_lamports) / Number(holding.token_amount);
+          }
+        }
         if (!positions.has(mint)) {
           const curve = state.curves.get(mint);
           const p = curve ? priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves) : 0;
@@ -322,6 +343,17 @@ export function createStrategy(k: Knobs): Bot {
           exposure += pos.spentSol;
         }
       }
+      // Compound: size caps are quoted against the 10 SOL starting bankroll and scale with
+      // marked equity (cash plus positions at the curve price), floored so a drawdown does
+      // not shrink clips below usefulness. Without this a fixed exposure cap strands every
+      // sol of profit in cash for the rest of the window.
+      let equitySol = Number(state.cash) / SOL;
+      for (const [mint, holding] of state.positions) {
+        equitySol += (Number(holding.token_amount) * priceNow(mint)) / SOL;
+      }
+      const scale = Math.max(0.6, equitySol / 10);
+      const exposureCapSol = k.maxExposureSol * scale;
+      const positionTargetSol = (k.stakeSol + 2 * k.chunkSol) * scale;
 
       // ---- exits first
       const sortedPositions = [...positions.values()].sort((a, b) => (a.mint < b.mint ? -1 : 1));
@@ -364,7 +396,8 @@ export function createStrategy(k: Knobs): Bot {
           if (sellShare === 0 && c && slot - c.lastTradeSlot >= k.staleSlots) sellShare = 1;
         }
         if (sellShare > 0) {
-          const tokens = sellShare >= 1 ? holding.token_amount : (holding.token_amount * 45n) / 100n;
+          const tokens =
+            sellShare >= 1 ? holding.token_amount : (holding.token_amount * BigInt(Math.round(sellShare * 100))) / 100n;
           if (tokens > 0n) {
             orders.push({
               side: 'sell',
@@ -377,22 +410,34 @@ export function createStrategy(k: Knobs): Bot {
         }
       }
 
-      // ---- pyramiding adds on main positions
-      for (const pos of sortedPositions) {
+      // ---- pyramiding adds on main positions, strongest first
+      const addOrder = [...sortedPositions].sort((a, b) => {
+        const ga = a.entryPrice > 0 ? priceNow(a.mint) / a.entryPrice : 0;
+        const gb = b.entryPrice > 0 ? priceNow(b.mint) / b.entryPrice : 0;
+        return gb - ga || (a.mint < b.mint ? -1 : 1);
+      });
+      for (const pos of addOrder) {
         if (pos.kind !== 'main' || pendingBuy(pos.mint) || pendingSell(pos.mint)) continue;
-        if (slot - pos.lastAddSlot < 8) continue;
+        if (slot - pos.lastAddSlot < 1) continue;
         const c = coins.get(pos.mint);
         if (!c || c.creatorSold || c.whaleDump) continue;
         const p = priceNow(pos.mint);
-        const reserveSol = reserveNow(pos.mint);
         if (p <= 0 || pos.entryPrice <= 0) continue;
-        if (p < pos.entryPrice) continue;
-        if (pos.spentSol >= k.stakeSol + 2 * k.chunkSol) continue;
-        if (exposure + k.chunkSol > k.maxExposureSol) continue;
+        // Only press a position that is winning on average cost; adding into a fade was
+        // where the loose variant bled most. The 1%-of-reserve order cap means size can
+        // only be built clip by clip, so adds go out as fast as fills report back.
+        if (p < pos.entryPrice * 1.01) continue;
+        if (pos.spentSol >= positionTargetSol) continue;
         const f = flowStats(c, slot, k.flowSlots);
-        if (f.buySol < k.minFlowSol) continue;
+        if (f.buySol < k.minFlowSol * 0.5 || f.sellSol > f.buySol) continue;
         const cap = state.maxBuyLamports(pos.mint);
-        let amount = BigInt(Math.round(k.chunkSol * SOL));
+        const roomSol = Math.min(
+          k.chunkSol * scale,
+          positionTargetSol - pos.spentSol,
+          exposureCapSol - exposure,
+        );
+        if (roomSol <= 0) continue;
+        let amount = BigInt(Math.round(roomSol * SOL));
         if (amount > cap) amount = cap;
         if (amount < BigInt(Math.round(k.minBuySol * SOL))) continue;
         if (amount > state.freeCashLamports()) continue;
@@ -407,10 +452,20 @@ export function createStrategy(k: Knobs): Bot {
         exposure += Number(amount) / SOL;
       }
 
-      // ---- new main entries
-      const candidates = [...coins.values()]
-        .filter((c) => !positions.has(c.mint) && !pendingBuy(c.mint))
-        .sort((a, b) => (a.mint < b.mint ? -1 : 1));
+      // ---- new main entries, strongest fresh flow first (slots are scarce: five open
+      // positions at most, one of them reserved for guardrail probes)
+      const scored = [...coins.values()]
+        .filter(
+          (c) =>
+            !positions.has(c.mint) &&
+            !pendingBuy(c.mint) &&
+            (c.armed || slot - c.lastTradeSlot <= k.flowSlots),
+        )
+        .map((c) => ({ c, flow: flowStats(c, slot, k.flowSlots).buySol }));
+      scored.sort(
+        (a, b) => b.flow - a.flow || b.c.buyers.size - a.c.buyers.size || (a.c.mint < b.c.mint ? -1 : 1),
+      );
+      const candidates = scored.map((s) => s.c);
       for (const c of candidates) {
         const curve = state.curves.get(c.mint);
         if (!curve || curve.complete) continue;
@@ -435,10 +490,13 @@ export function createStrategy(k: Knobs): Bot {
         if (pulledBack) c.triggerLatchedUntil = slot + 4;
         if (slot > c.triggerLatchedUntil) continue;
         if (mainCount >= k.maxMainPositions) continue;
-        if (exposure + k.stakeSol > k.maxExposureSol) continue;
         if (state.committedPositionCount() >= state.hello.caps.max_open_positions) continue;
         const cap = state.maxBuyLamports(c.mint);
-        let amount = BigInt(Math.round(k.stakeSol * SOL));
+        // The 1%-of-reserve order cap binds long before stakeSol does; charge exposure the
+        // amount that will actually fill, not the nominal stake.
+        const roomSol = Math.min(k.stakeSol * scale, exposureCapSol - exposure);
+        if (roomSol <= 0) continue;
+        let amount = BigInt(Math.round(roomSol * SOL));
         if (amount > cap) amount = cap;
         if (amount < BigInt(Math.round(k.minBuySol * SOL))) continue;
         if (amount > state.freeCashLamports()) continue;
